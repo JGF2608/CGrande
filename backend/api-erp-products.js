@@ -2,6 +2,8 @@ const { Pool } = require('pg');
 
 // PostgreSQL no permite parametrizar identificadores; esta lista evita insertar una columna arbitraria en el SQL.
 const allowedPriceColumns = new Set(['precio_com', 'precio_va', 'precio_vb']);
+// Limita la consulta del ERP a los esquemas productivos y de prueba conocidos.
+const allowedProductSchemas = new Set(['public', 'backup']);
 
 // Distingue errores de configuración para devolver un estado 503 y un mensaje claro al administrador.
 function configurationError(message) {
@@ -21,6 +23,7 @@ function createErpProductService({ env = process.env, PoolClass = Pool } = {}) {
     const user = String(env.ERP_DB_USER || '').trim();
     const password = String(env.ERP_DB_PASSWORD || '');
     const port = Number(env.ERP_DB_PORT || 5432);
+    const schema = String(env.ERP_DB_SCHEMA || 'public').trim();
     const priceColumn = String(env.ERP_PRODUCT_PRICE_COLUMN || 'precio_va').trim();
     const ssl = String(env.ERP_DB_SSL || 'true').trim().toLowerCase();
 
@@ -29,6 +32,9 @@ function createErpProductService({ env = process.env, PoolClass = Pool } = {}) {
     }
     if (!Number.isInteger(port) || port < 1 || port > 65535) {
       throw configurationError('El puerto de PostgreSQL del ERP no es válido.');
+    }
+    if (!allowedProductSchemas.has(schema)) {
+      throw configurationError('El esquema configurado para consultar productos del ERP no está permitido.');
     }
     if (!allowedPriceColumns.has(priceColumn)) {
       throw configurationError('La columna de precio configurada para el ERP no está permitida.');
@@ -51,15 +57,15 @@ function createErpProductService({ env = process.env, PoolClass = Pool } = {}) {
       });
     }
 
-    return { pool, priceColumn };
+    return { pool, priceColumn, schema };
   }
 
   // Lee solo los campos aprobados del ERP y los adapta al contrato que expone la API.
   async function listProducts() {
-    const { pool: connection, priceColumn } = getPool();
+    const { pool: connection, priceColumn, schema } = getPool();
     const result = await connection.query(
       `SELECT codigo, nombre, ${priceColumn} AS reference_price
-       FROM public.producto
+       FROM ${schema}.producto
        ORDER BY codigo`,
     );
 

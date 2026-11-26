@@ -46,11 +46,11 @@ El panel administrativo conserva desde su implementación los cambios de cliente
 
 ## Consulta de productos del ERP
 
-La ruta administrativa `GET /api/erp/products` consulta en vivo, en modo de solo lectura, la tabla `public.producto` de PostgreSQL. Requiere una sesión de administración y devuelve `code`, `name`, `description` (vacía por ahora) y `referencePrice`. La ruta del catálogo actual (`/api/products`) sigue usando SQLite; esta consulta inicial no modifica la web pública ni las cotizaciones.
+La ruta administrativa `GET /api/erp/products` consulta en vivo, en modo de solo lectura, la tabla `producto` de PostgreSQL. Por defecto usa el esquema `public`; `ERP_DB_SCHEMA=backup` permite consultar una copia de pruebas explícitamente configurada. Requiere una sesión de administración y devuelve `code`, `name`, `description` (vacía por ahora) y `referencePrice`. La ruta del catálogo actual (`/api/products`) sigue usando SQLite; esta consulta no modifica la web pública ni las cotizaciones.
 
-La consulta usa `codigo`, `nombre` y `precio_va`. La columna de precio se puede cambiar mediante `ERP_PRODUCT_PRICE_COLUMN` a `precio_com` o `precio_vb`. No se concatena un nombre de columna arbitrario en la consulta: solo se aceptan esas tres opciones.
+La consulta usa `codigo`, `nombre` y `precio_va`. La columna de precio se puede cambiar mediante `ERP_PRODUCT_PRICE_COLUMN` a `precio_com` o `precio_vb`. `ERP_DB_SCHEMA` solo acepta `public` o `backup`, y la columna de precio solo acepta esas tres opciones; valores arbitrarios se rechazan antes de conectar. En producción, mantén `ERP_DB_SCHEMA=public`; configura `backup` únicamente en desarrollo cuando la copia de prueba exista y el usuario de conexión tenga permisos de solo lectura sobre ella. La tabla de `backup` es una instantánea y no se sincroniza automáticamente.
 
-Configura `ERP_DB_HOST`, `ERP_DB_PORT`, `ERP_DB_NAME`, `ERP_DB_USER` y `ERP_DB_PASSWORD` en el entorno privado del servidor. TLS se mantiene activo por defecto (`ERP_DB_SSL=true`); desactívalo solo si el administrador de PostgreSQL confirma que el servidor no lo admite. La cuenta debe tener permiso de lectura sobre `public.producto`. No incluyas credenciales en Git ni las compartas por chat.
+Configura `ERP_DB_HOST`, `ERP_DB_PORT`, `ERP_DB_NAME`, `ERP_DB_USER` y `ERP_DB_PASSWORD` en el entorno privado del servidor. TLS se mantiene activo por defecto (`ERP_DB_SSL=true`); desactívalo solo si el administrador de PostgreSQL confirma que el servidor no lo admite. La cuenta debe tener permiso de lectura sobre la tabla del esquema configurado. No incluyas credenciales en Git ni las compartas por chat.
 
 ## Cuentas administradoras en CWP
 
