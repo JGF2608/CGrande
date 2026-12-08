@@ -115,7 +115,7 @@ CREATE TABLE IF NOT EXISTS puntos_atencion (
 
 CREATE TABLE IF NOT EXISTS productos (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
-  codigo TEXT NOT NULL UNIQUE,
+  codigo_erp TEXT UNIQUE,
   nombre TEXT NOT NULL,
   descripcion TEXT,
   precio_referencial NUMERIC NOT NULL DEFAULT 0 CHECK (precio_referencial >= 0),
@@ -123,10 +123,24 @@ CREATE TABLE IF NOT EXISTS productos (
   id_unidad_medida INTEGER,
   imagen_url TEXT,
   activo INTEGER NOT NULL DEFAULT 1 CHECK (activo IN (0, 1)),
+  estado TEXT NOT NULL DEFAULT 'activo' CHECK (estado IN ('activo', 'en revisión', 'inactivo')),
+  presente_en_erp INTEGER NOT NULL DEFAULT 0 CHECK (presente_en_erp IN (0, 1)),
+  fecha_sincronizacion_erp TEXT,
   fecha_creacion TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
   fecha_actualizacion TEXT,
   FOREIGN KEY (id_categoria) REFERENCES categorias_producto(id),
   FOREIGN KEY (id_unidad_medida) REFERENCES unidades_medida(id)
+);
+
+CREATE TABLE IF NOT EXISTS sincronizacion_productos_erp (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  fecha_sincronizacion TEXT NOT NULL,
+  total INTEGER NOT NULL,
+  nuevos INTEGER NOT NULL,
+  actualizados INTEGER NOT NULL,
+  sin_cambios INTEGER NOT NULL,
+  productos_locales_archivados INTEGER NOT NULL,
+  completo INTEGER NOT NULL DEFAULT 1 CHECK (completo IN (0, 1))
 );
 
 -- CLIENTES Y COTIZACIONES: relaciona usuarios, clientes y productos solicitados.

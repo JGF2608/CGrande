@@ -6,7 +6,7 @@
   "_comentarios": {
     "main": "Indica el archivo principal que inicia el servidor de la aplicación.",
     "scripts": "Define el inicio, las comprobaciones, las pruebas y los comandos CLI para administrar cuentas.",
-    "dependencies": "Instala Nodemailer para correo y pg para consultar productos del ERP PostgreSQL.",
+    "dependencies": "Instala Nodemailer para correo, pg para consultar productos del ERP PostgreSQL y yauzl para leer archivos ZIP.",
     "engines": "Exige una versión de Node.js compatible con el módulo integrado node:sqlite."
   },
   "main": "backend/server.js",
@@ -18,8 +18,10 @@
     "test": "node --test"
   },
   "dependencies": {
+    "exceljs": "^4.4.0",
     "nodemailer": "^10.0.9",
-    "pg": "^8.23.1"
+    "pg": "^8.23.1",
+    "yauzl": "^3.4.0"
   },
   "engines": {
     "node": ">=22.13.0"

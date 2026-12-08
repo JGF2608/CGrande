@@ -94,6 +94,140 @@ function migrateNormalizedUsers() {
 
 migrateNormalizedUsers();
 database.exec(schemaSql);
+const existingProductColumns = tableColumns('productos');
+if (!existingProductColumns.has('estado')) {
+  database.exec("ALTER TABLE productos ADD COLUMN estado TEXT NOT NULL DEFAULT 'activo' CHECK (estado IN ('activo', 'en revisión', 'inactivo'))");
+  database.prepare("UPDATE productos SET estado = CASE WHEN activo = 1 THEN 'activo' ELSE 'inactivo' END").run();
+}
+if (!existingProductColumns.has('presente_en_erp')) {
+  database.exec('ALTER TABLE productos ADD COLUMN presente_en_erp INTEGER NOT NULL DEFAULT 0 CHECK (presente_en_erp IN (0, 1))');
+}
+if (!existingProductColumns.has('fecha_sincronizacion_erp')) database.exec('ALTER TABLE productos ADD COLUMN fecha_sincronizacion_erp TEXT');
+function migrateProductCodeToErpCode() {
+  const columns = tableColumns('productos');
+  if (columns.has('codigo_erp')) return;
+  if (!columns.has('codigo')) throw new Error('No se puede migrar el identificador de productos: falta la columna codigo.');
+
+  const backupPath = path.join(dataDirectory, 'mvp_catalogo.pre-erp-code-migration.db');
+  if (fs.existsSync(databasePath) && !fs.existsSync(backupPath)) fs.copyFileSync(databasePath, backupPath);
+
+  database.exec('PRAGMA foreign_keys = OFF;');
+  database.exec('BEGIN IMMEDIATE');
+  try {
+    database.exec(`
+      CREATE TABLE productos_con_codigo_erp (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        codigo_erp TEXT UNIQUE,
+        nombre TEXT NOT NULL,
+        descripcion TEXT,
+        precio_referencial NUMERIC NOT NULL DEFAULT 0 CHECK (precio_referencial >= 0),
+        id_categoria INTEGER,
+        id_unidad_medida INTEGER,
+        imagen_url TEXT,
+        activo INTEGER NOT NULL DEFAULT 1 CHECK (activo IN (0, 1)),
+        estado TEXT NOT NULL DEFAULT 'activo' CHECK (estado IN ('activo', 'en revisión', 'inactivo')),
+        presente_en_erp INTEGER NOT NULL DEFAULT 0 CHECK (presente_en_erp IN (0, 1)),
+        fecha_sincronizacion_erp TEXT,
+        fecha_creacion TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        fecha_actualizacion TEXT,
+        FOREIGN KEY (id_categoria) REFERENCES categorias_producto(id),
+        FOREIGN KEY (id_unidad_medida) REFERENCES unidades_medida(id)
+      );
+      INSERT INTO productos_con_codigo_erp
+        (id, codigo_erp, nombre, descripcion, precio_referencial, id_categoria, id_unidad_medida, imagen_url,
+         activo, estado, presente_en_erp, fecha_sincronizacion_erp, fecha_creacion, fecha_actualizacion)
+      SELECT id, codigo, nombre, descripcion, precio_referencial, id_categoria, id_unidad_medida, imagen_url,
+        activo, estado, presente_en_erp, fecha_sincronizacion_erp, fecha_creacion, fecha_actualizacion
+      FROM productos;
+      DROP TABLE productos;
+      ALTER TABLE productos_con_codigo_erp RENAME TO productos;
+    `);
+    database.exec('COMMIT');
+  } catch (error) {
+    database.exec('ROLLBACK');
+    throw error;
+  } finally {
+    database.exec('PRAGMA foreign_keys = ON;');
+  }
+
+  if (database.prepare('PRAGMA foreign_key_check').all().length) {
+    throw new Error('La migración del código ERP dejó relaciones inválidas. Restaura el respaldo previo.');
+  }
+}
+migrateProductCodeToErpCode();
+function migrateErpProductsToCatalog() {
+  if (!tableDefinition('productos_erp')) return;
+  const backupPath = path.join(dataDirectory, 'mvp_catalogo.pre-erp-products-unification.db');
+  if (fs.existsSync(databasePath) && !fs.existsSync(backupPath)) fs.copyFileSync(databasePath, backupPath);
+  const legacyProducts = database.prepare(`SELECT codigo, nombre, precio_referencial, descripcion_web, id_categoria_web,
+    imagen_url_web, id_producto_web, estado, presente_en_erp, fecha_sincronizacion
+    FROM productos_erp ORDER BY codigo`).all();
+  const findByCode = database.prepare(`SELECT id, codigo_erp, nombre, descripcion, precio_referencial,
+    id_categoria, imagen_url, activo FROM productos WHERE codigo_erp = ?`);
+  const findById = database.prepare(`SELECT id, codigo_erp, nombre, descripcion, precio_referencial,
+    id_categoria, imagen_url, activo FROM productos WHERE id = ?`);
+  const insertProduct = database.prepare(`INSERT INTO productos
+    (codigo_erp, nombre, descripcion, precio_referencial, id_categoria, imagen_url, activo, estado, presente_en_erp, fecha_sincronizacion_erp)
+    VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?)`);
+  const updateProduct = database.prepare(`UPDATE productos SET codigo_erp = ?, nombre = ?, descripcion = ?,
+    precio_referencial = ?, id_categoria = ?, imagen_url = ?, estado = ?, presente_en_erp = ?,
+    fecha_sincronizacion_erp = ? WHERE id = ?`);
+
+  database.exec('BEGIN IMMEDIATE');
+  try {
+    for (const legacyProduct of legacyProducts) {
+      const byId = legacyProduct.id_producto_web ? findById.get(legacyProduct.id_producto_web) : null;
+      const byCode = findByCode.get(legacyProduct.codigo);
+      if (byId && byCode && byId.id !== byCode.id) {
+        throw new Error(`No se puede unificar el producto ERP ${legacyProduct.codigo}: su vínculo apunta a otro producto web.`);
+      }
+      const existing = byId || byCode;
+      const codeConflict = existing && findByCode.get(legacyProduct.codigo);
+      if (codeConflict && codeConflict.id !== existing.id) {
+        throw new Error(`No se puede unificar el producto ERP ${legacyProduct.codigo}: el código ya pertenece a otro producto web.`);
+      }
+
+      if (existing) {
+        const status = existing.activo
+          ? 'activo'
+          : legacyProduct.estado === 'pendiente' && legacyProduct.presente_en_erp
+            ? 'en revisión'
+            : 'inactivo';
+        updateProduct.run(
+          legacyProduct.codigo,
+          legacyProduct.nombre,
+          existing.descripcion || legacyProduct.descripcion_web || null,
+          legacyProduct.precio_referencial ?? existing.precio_referencial,
+          existing.id_categoria ?? legacyProduct.id_categoria_web,
+          existing.imagen_url || legacyProduct.imagen_url_web || null,
+          status,
+          legacyProduct.presente_en_erp,
+          legacyProduct.fecha_sincronizacion,
+          existing.id,
+        );
+      } else {
+        insertProduct.run(
+          legacyProduct.codigo,
+          legacyProduct.nombre,
+          legacyProduct.descripcion_web || null,
+          legacyProduct.precio_referencial ?? 0,
+          legacyProduct.id_categoria_web,
+          legacyProduct.imagen_url_web,
+          legacyProduct.presente_en_erp ? 'en revisión' : 'inactivo',
+          legacyProduct.presente_en_erp,
+          legacyProduct.fecha_sincronizacion,
+        );
+      }
+    }
+    database.exec('DROP TABLE productos_erp');
+    database.exec('COMMIT');
+  } catch (error) {
+    database.exec('ROLLBACK');
+    throw error;
+  }
+}
+migrateErpProductsToCatalog();
+if (!tableColumns('sincronizacion_productos_erp').has('completo')) database.exec('ALTER TABLE sincronizacion_productos_erp ADD COLUMN completo INTEGER NOT NULL DEFAULT 1 CHECK (completo IN (0, 1))');
 if (!tableColumns('registro_auditoria_administrativa').has('nombre_entidad')) database.exec("ALTER TABLE registro_auditoria_administrativa ADD COLUMN nombre_entidad TEXT NOT NULL DEFAULT ''");
 
 function getAuditEntityName(entity, entityId) {
@@ -479,7 +613,7 @@ function initializeData() {
       ['PRD-0002', 'Producto Técnico B', 'Línea técnica', 'Diseñado para rendimiento y precisión.', 0, '🔩'],
       ['PRD-0003', 'Producto Profesional C', 'Línea profesional', 'Calidad confiable para tu negocio.', 0, '🧰'],
     ];
-    const insert = database.prepare('INSERT INTO productos (codigo, nombre, descripcion, precio_referencial, id_categoria, id_unidad_medida, imagen_url) VALUES (?, ?, ?, ?, ?, ?, ?)');
+    const insert = database.prepare('INSERT INTO productos (codigo_erp, nombre, descripcion, precio_referencial, id_categoria, id_unidad_medida, imagen_url) VALUES (?, ?, ?, ?, ?, ?, ?)');
     initial.forEach(([code, name, category, description, price, image]) => insert.run(code, name, description, price, getOrCreateCategory(category), unitId, image));
   }
   if (!database.prepare('SELECT id FROM pedidos LIMIT 1').get()) {
@@ -577,8 +711,402 @@ function deleteCategory(id, actor) {
     throw error;
   }
 }
-function listProducts() { return database.prepare('SELECT p.id, p.codigo, p.nombre AS name, p.id_categoria AS categoryId, c.nombre AS category, c.id_categoria_padre AS parentCategoryId, cp.nombre AS parentCategory, p.descripcion AS description, p.imagen_url AS image, COALESCE(um.abreviatura, \'UND\') AS unit FROM productos p LEFT JOIN categorias_producto c ON c.id = p.id_categoria LEFT JOIN categorias_producto cp ON cp.id = c.id_categoria_padre LEFT JOIN unidades_medida um ON um.id = p.id_unidad_medida WHERE p.activo = 1 ORDER BY p.id').all().map((item) => ({ ...item, image: publicImageUrl(item.image) })); }
-function listInactiveProducts() { return database.prepare('SELECT p.id, p.codigo, p.nombre AS name, p.id_categoria AS categoryId, c.nombre AS category, c.id_categoria_padre AS parentCategoryId, cp.nombre AS parentCategory, p.descripcion AS description, p.imagen_url AS image, COALESCE(um.abreviatura, \'UND\') AS unit FROM productos p LEFT JOIN categorias_producto c ON c.id = p.id_categoria LEFT JOIN categorias_producto cp ON cp.id = c.id_categoria_padre LEFT JOIN unidades_medida um ON um.id = p.id_unidad_medida WHERE p.activo = 0 ORDER BY p.id DESC').all().map((item) => ({ ...item, image: publicImageUrl(item.image) })); }
+function syncErpProducts(products, { completeSnapshot = true } = {}) {
+  if (!Array.isArray(products) || products.length === 0) {
+    const error = new Error('El ERP no devolvió productos; no se modificó el catálogo local.');
+    error.statusCode = 502;
+    error.code = 'ERP_EMPTY_PRODUCTS';
+    throw error;
+  }
+
+  const normalizedProducts = products.map((product) => {
+    const code = String(product.code ?? '').trim();
+    const name = String(product.name ?? '').trim();
+    const referencePrice = product.referencePrice === null ? null : Number(product.referencePrice);
+    if (!code || !name || (referencePrice !== null && (!Number.isFinite(referencePrice) || referencePrice < 0))) {
+      throw new Error('El ERP devolvió un producto con código, nombre o precio no válido.');
+    }
+    return { code, name, referencePrice };
+  });
+  if (new Set(normalizedProducts.map((product) => product.code)).size !== normalizedProducts.length) {
+    throw new Error('El ERP devolvió códigos de producto duplicados; no se modificó la base local.');
+  }
+
+  const syncedAt = new Date().toISOString();
+  let inserted = 0;
+  let updated = 0;
+  let unchanged = 0;
+  let archivedLocalProducts = 0;
+  const previousSync = database.prepare('SELECT id, completo FROM sincronizacion_productos_erp WHERE id = 1').get();
+  const findProduct = database.prepare(`SELECT id, nombre, precio_referencial AS referencePrice, activo, estado,
+    fecha_sincronizacion_erp AS syncedAt FROM productos WHERE codigo_erp = ?`);
+  const insertProduct = database.prepare(`INSERT INTO productos
+    (codigo_erp, nombre, precio_referencial, activo, estado, presente_en_erp, fecha_sincronizacion_erp)
+    VALUES (?, ?, ?, 0, 'en revisión', 1, ?)`);
+  const updateProduct = database.prepare(`UPDATE productos SET nombre = ?, precio_referencial = ?,
+    estado = ?, presente_en_erp = 1, fecha_sincronizacion_erp = ?, fecha_actualizacion = CURRENT_TIMESTAMP
+    WHERE id = ?`);
+
+  database.exec('BEGIN IMMEDIATE');
+  try {
+    if (completeSnapshot) database.prepare('UPDATE productos SET presente_en_erp = 0').run();
+    for (const product of normalizedProducts) {
+      const current = findProduct.get(product.code);
+      const referencePrice = product.referencePrice ?? 0;
+      const fieldsChanged = !current
+        || current.nombre !== product.name
+        || Number(current.referencePrice) !== referencePrice;
+
+      if (current) {
+        updateProduct.run(product.name, referencePrice, current.activo ? 'activo' : current.estado, syncedAt, current.id);
+        if (!current.syncedAt) inserted += 1;
+        else if (fieldsChanged) updated += 1;
+        else unchanged += 1;
+      } else {
+        insertProduct.run(product.code, product.name, referencePrice, syncedAt);
+        inserted += 1;
+      }
+    }
+
+    if (completeSnapshot && (!previousSync || !previousSync.completo)) {
+      archivedLocalProducts = database.prepare(`UPDATE productos
+        SET activo = 0, estado = 'inactivo', fecha_actualizacion = CURRENT_TIMESTAMP
+        WHERE activo = 1 AND presente_en_erp = 0`).run().changes;
+    }
+    if (completeSnapshot) {
+      database.prepare(`UPDATE productos SET estado = 'inactivo'
+        WHERE estado = 'en revisión' AND presente_en_erp = 0`).run();
+    }
+
+    database.prepare(`INSERT INTO sincronizacion_productos_erp
+      (id, fecha_sincronizacion, total, nuevos, actualizados, sin_cambios, productos_locales_archivados, completo)
+      VALUES (1, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET
+        fecha_sincronizacion = excluded.fecha_sincronizacion,
+        total = excluded.total,
+        nuevos = excluded.nuevos,
+        actualizados = excluded.actualizados,
+        sin_cambios = excluded.sin_cambios,
+        productos_locales_archivados = excluded.productos_locales_archivados,
+        completo = excluded.completo`)
+      .run(syncedAt, normalizedProducts.length, inserted, updated, unchanged, archivedLocalProducts, Number(completeSnapshot));
+    database.exec('COMMIT');
+  } catch (error) {
+    database.exec('ROLLBACK');
+    throw error;
+  }
+
+  return {
+    total: normalizedProducts.length,
+    inserted,
+    updated,
+    unchanged,
+    archivedLocalProducts,
+    completeSnapshot,
+    syncedAt,
+  };
+}
+function getErpProductSyncStatus() {
+  const status = database.prepare(`SELECT fecha_sincronizacion AS syncedAt, total, nuevos AS inserted,
+    actualizados AS updated, sin_cambios AS unchanged, productos_locales_archivados AS archivedLocalProducts,
+    completo AS completeSnapshot
+    FROM sincronizacion_productos_erp WHERE id = 1`).get();
+  const pending = database.prepare("SELECT COUNT(*) AS total FROM productos WHERE estado = 'en revisión' AND presente_en_erp = 1").get().total;
+  return { ...(status || { syncedAt: null, total: 0, inserted: 0, updated: 0, unchanged: 0, archivedLocalProducts: 0, completeSnapshot: false }), pending };
+}
+function listSyncedErpProducts(limit = 20) {
+  const safeLimit = Math.min(100, Math.max(1, Math.trunc(Number(limit) || 20)));
+  return database.prepare(`SELECT codigo_erp AS code, nombre AS name, precio_referencial AS referencePrice,
+    estado AS status, presente_en_erp AS presentInErp, descripcion AS description,
+    id_categoria AS categoryId, imagen_url AS image, fecha_sincronizacion_erp AS syncedAt
+    FROM productos WHERE fecha_sincronizacion_erp IS NOT NULL
+    ORDER BY nombre COLLATE NOCASE LIMIT ?`).all(safeLimit);
+}
+function listErpProductsForExport(erpSourceProducts) {
+  const savedProducts = database.prepare(`SELECT * FROM (
+    SELECT
+      p.estado AS status,
+      p.codigo_erp AS erpCode,
+      CASE WHEN p.fecha_sincronizacion_erp IS NULL THEN NULL ELSE p.nombre END AS erpName,
+      '' AS erpDescription,
+      CASE WHEN p.fecha_sincronizacion_erp IS NULL THEN NULL ELSE p.precio_referencial END AS erpPrice,
+      CASE WHEN p.fecha_sincronizacion_erp IS NULL OR p.presente_en_erp = 0 THEN 'No' ELSE 'Sí' END AS presentInErp,
+      CASE WHEN p.fecha_sincronizacion_erp IS NULL THEN 'No sincronizado'
+        WHEN p.estado = 'en revisión' THEN 'Pendiente de revisión'
+        WHEN p.estado = 'inactivo' THEN 'Inactivo'
+        ELSE 'Vinculado' END AS linkStatus,
+      p.fecha_sincronizacion_erp AS erpSyncedAt,
+      p.id AS webProductId, p.codigo_erp AS webCode, p.nombre AS webName,
+      p.precio_referencial AS webPrice, p.descripcion AS webDescription,
+      p.id_categoria AS webCategoryId, c.nombre AS webCategory,
+      p.id_unidad_medida AS webUnitId, um.nombre AS webUnit,
+      um.abreviatura AS webUnitAbbreviation, p.imagen_url AS webImage,
+      CASE WHEN p.activo = 1 THEN 'Sí' ELSE 'No' END AS webActive,
+      p.fecha_creacion AS webCreatedAt, p.fecha_actualizacion AS webUpdatedAt
+    FROM productos p
+    LEFT JOIN categorias_producto c ON c.id = p.id_categoria
+    LEFT JOIN unidades_medida um ON um.id = p.id_unidad_medida
+  ) ORDER BY COALESCE(erpName, webName) COLLATE NOCASE, erpCode, webProductId`).all()
+    .map((product) => ({ ...product, webImage: publicImageUrl(product.webImage) }));
+  if (!Array.isArray(erpSourceProducts)) return savedProducts;
+
+  const savedByCode = new Map();
+  for (const product of savedProducts) {
+    if (product.erpCode) savedByCode.set(String(product.erpCode), product);
+  }
+  const liveErpCodes = new Set();
+  const liveProducts = erpSourceProducts.map((sourceProduct) => {
+    const code = String(sourceProduct.code ?? '').trim();
+    liveErpCodes.add(code);
+    const saved = savedByCode.get(code);
+    return {
+      ...(saved || {}),
+      status: saved?.status || 'en revisión',
+      erpCode: code,
+      erpName: sourceProduct.name || '',
+      erpDescription: sourceProduct.description || '',
+      erpPrice: sourceProduct.referencePrice ?? null,
+      presentInErp: 'Sí',
+      linkStatus: saved?.linkStatus || 'Pendiente de revisión',
+      erpSyncedAt: saved?.erpSyncedAt || null,
+      webCode: code,
+    };
+  });
+  const historicalProducts = savedProducts.filter((product) => !product.erpCode
+    || !liveErpCodes.has(String(product.erpCode)))
+    .map((product) => ({
+      ...product,
+      presentInErp: 'No',
+    }));
+  return [...liveProducts, ...historicalProducts];
+}
+function spreadsheetProductError(rowNumber, message) {
+  const error = new Error(`Fila ${rowNumber}: ${message}`);
+  error.statusCode = 400;
+  return error;
+}
+function normalizeSpreadsheetImage(image, rowNumber) {
+  const value = String(image || '').trim();
+  if (value.length > 2048) throw spreadsheetProductError(rowNumber, 'la referencia de imagen supera el máximo de 2048 caracteres.');
+  if (isMediaReference(value) && mediaReference(value).startsWith('media/products/')) return mediaReference(value);
+  try {
+    const url = new URL(value);
+    if (['http:', 'https:'].includes(url.protocol) && !url.username && !url.password) return value;
+  } catch {}
+  if (value.length <= 32 && !/[\/\\<>\u0000-\u001f]/.test(value) && !/^(?:javascript|data):/i.test(value)) return value;
+  throw spreadsheetProductError(rowNumber, '«Imagen web» debe ser una URL HTTP(S), una ruta de imagen de producto o un símbolo corto.');
+}
+function updateProductsFromErpWorkbook(updates, actor) {
+  if (!Array.isArray(updates)) throw new Error('El Excel no contiene una lista de productos válida.');
+  if (updates.length > 10000) throw new Error('El Excel supera el máximo de 10000 productos por actualización.');
+
+  const findProduct = database.prepare(`SELECT id, descripcion, id_categoria AS categoryId,
+    id_unidad_medida AS unitId, imagen_url AS image, activo, estado FROM productos WHERE id = ?`);
+  const findCategory = database.prepare('SELECT id FROM categorias_producto WHERE nombre = ? COLLATE NOCASE AND activo = 1');
+  const findUnit = database.prepare('SELECT id FROM unidades_medida WHERE nombre = ? COLLATE NOCASE AND activo = 1');
+  const findCategoryStatus = database.prepare('SELECT activo FROM categorias_producto WHERE id = ?');
+  const updateProduct = database.prepare(`UPDATE productos SET descripcion = ?, id_categoria = ?,
+    id_unidad_medida = ?, imagen_url = ?, activo = ?, estado = ?, fecha_actualizacion = CURRENT_TIMESTAMP
+    WHERE id = ?`);
+  const seenIds = new Set();
+  let updated = 0;
+  let unchanged = 0;
+
+  database.exec('BEGIN IMMEDIATE');
+  try {
+    for (const [index, item] of updates.entries()) {
+      const rowNumber = Number(item.rowNumber) || index + 2;
+      const id = Number(item.id);
+      if (!Number.isSafeInteger(id) || id < 1) throw spreadsheetProductError(rowNumber, '«ID producto web» debe ser un entero positivo.');
+      if (seenIds.has(id)) throw spreadsheetProductError(rowNumber, `el ID de producto ${id} aparece más de una vez.`);
+      seenIds.add(id);
+
+      const current = findProduct.get(id);
+      if (!current) throw spreadsheetProductError(rowNumber, `no existe el producto web con ID ${id}.`);
+
+      let description = current.descripcion;
+      let categoryId = current.categoryId;
+      let unitId = current.unitId;
+      let image = current.image;
+      let active = current.activo;
+      let status = current.estado;
+      const changedFields = [];
+
+      if (Object.hasOwn(item, 'description')) {
+        description = String(item.description).trim();
+        if (description.length > 10000) throw spreadsheetProductError(rowNumber, '«Descripción web» supera el máximo de 10000 caracteres.');
+      }
+      if (Object.hasOwn(item, 'category')) {
+        const category = findCategory.get(String(item.category).trim());
+        if (!category) throw spreadsheetProductError(rowNumber, `la categoría «${item.category}» no existe o está inactiva.`);
+        categoryId = category.id;
+      }
+      if (Object.hasOwn(item, 'unit')) {
+        const unit = findUnit.get(String(item.unit).trim());
+        if (!unit) throw spreadsheetProductError(rowNumber, `la unidad «${item.unit}» no existe o está inactiva.`);
+        unitId = unit.id;
+      }
+      if (Object.hasOwn(item, 'image')) image = normalizeSpreadsheetImage(item.image, rowNumber);
+      if (Object.hasOwn(item, 'active')) {
+        if (typeof item.active !== 'boolean') throw spreadsheetProductError(rowNumber, '«Activo en web» debe ser Sí o No.');
+        active = Number(item.active);
+        if (item.active) {
+          if (!categoryId) throw spreadsheetProductError(rowNumber, 'asigna una categoría antes de activar el producto.');
+          if (!findCategoryStatus.get(categoryId)?.activo) {
+            throw spreadsheetProductError(rowNumber, 'la categoría debe estar activa antes de activar el producto.');
+          }
+          if (!image) throw spreadsheetProductError(rowNumber, 'asigna una imagen antes de activar el producto.');
+          status = 'activo';
+        } else if (current.activo) {
+          status = 'inactivo';
+        }
+      }
+
+      if (description !== current.descripcion) changedFields.push('description');
+      if (categoryId !== current.categoryId) changedFields.push('categoryId');
+      if (unitId !== current.unitId) changedFields.push('unit');
+      if (image !== current.image) changedFields.push('image');
+      if (active !== current.activo) changedFields.push('active');
+      if (status !== current.estado) changedFields.push('status');
+      if (!changedFields.length) {
+        unchanged += 1;
+        continue;
+      }
+
+      updateProduct.run(description, categoryId, unitId, image, active, status, id);
+      recordAuditEvent(actor, 'producto', id, 'modificado', changedFields);
+      updated += 1;
+    }
+    database.exec('COMMIT');
+  } catch (error) {
+    database.exec('ROLLBACK');
+    throw error;
+  }
+
+  return { processed: updates.length, updated, unchanged };
+}
+function importProductImagesByErpCode(images, actor) {
+  if (!Array.isArray(images)) throw new Error('El ZIP no contiene una lista de imágenes válida.');
+  const normalizeCode = (value) => String(value || '').replace(/\D/g, '').replace(/^0+(?=\d)/, '');
+  const productsByCode = new Map();
+  const ambiguousCodes = new Set();
+  const numericProductsByCode = new Map();
+  const ambiguousNumericCodes = new Set();
+  for (const product of database.prepare(`SELECT id, codigo_erp AS code, imagen_url AS image
+    FROM productos WHERE codigo_erp IS NOT NULL AND codigo_erp <> ''`).all()) {
+    const erpCode = String(product.code || '').trim();
+    const numericCode = normalizeCode(erpCode);
+    if (!numericCode) continue;
+    if (productsByCode.has(numericCode)) ambiguousCodes.add(numericCode);
+    else productsByCode.set(numericCode, product);
+    if (/^\d+$/.test(erpCode)) {
+      if (numericProductsByCode.has(erpCode)) ambiguousNumericCodes.add(erpCode);
+      else numericProductsByCode.set(erpCode, product);
+    }
+  }
+
+  const seenCodes = new Set();
+  const seenProductIds = new Set();
+  const replacements = [];
+  const unmatched = [];
+  let unchanged = 0;
+  for (const image of images) {
+    const numericCode = String(image.numericCode || '');
+    if (!/^\d+$/.test(numericCode)) {
+      const error = new Error('Una imagen del ZIP no tiene un código numérico válido.');
+      error.statusCode = 400;
+      throw error;
+    }
+    if (seenCodes.has(numericCode)) {
+      const error = new Error(`El ZIP contiene más de una imagen para el código numérico ${numericCode}.`);
+      error.statusCode = 400;
+      throw error;
+    }
+    seenCodes.add(numericCode);
+    if (ambiguousNumericCodes.has(numericCode)) {
+      const error = new Error(`El código numérico ${numericCode} corresponde a más de un código ERP numérico. No se actualizaron las imágenes.`);
+      error.statusCode = 400;
+      throw error;
+    }
+    const fallbackCode = normalizeCode(numericCode);
+    const product = numericProductsByCode.get(numericCode)
+      || (ambiguousCodes.has(fallbackCode) ? null : productsByCode.get(fallbackCode));
+    if (!numericProductsByCode.has(numericCode) && ambiguousCodes.has(fallbackCode)) {
+      const error = new Error(`El código numérico ${numericCode} corresponde a más de un código ERP. No se actualizaron las imágenes.`);
+      error.statusCode = 400;
+      throw error;
+    }
+    if (!product) {
+      unmatched.push(image.filename);
+      continue;
+    }
+    if (seenProductIds.has(product.id)) {
+      const error = new Error(`Más de una imagen del ZIP coincide con el código ERP del producto ${product.code}.`);
+      error.statusCode = 400;
+      throw error;
+    }
+    seenProductIds.add(product.id);
+    const extension = String(image.extension || '').toLowerCase();
+    const content = image.content;
+    if (!['png', 'jpg', 'webp'].includes(extension) || !Buffer.isBuffer(content) || !content.length) {
+      const error = new Error(`La imagen «${image.filename || numericCode}» no tiene un formato válido.`);
+      error.statusCode = 400;
+      throw error;
+    }
+    const currentFile = mediaFile(product.image);
+    if (currentFile && fs.readFileSync(currentFile.path).equals(content)) {
+      unchanged += 1;
+      continue;
+    }
+    replacements.push({ ...image, numericCode, product });
+  }
+
+  const savedMedia = [];
+  try {
+    for (const image of replacements) {
+      const mime = image.extension === 'jpg' ? 'image/jpeg' : `image/${image.extension}`;
+      const dataImage = `data:${mime};base64,${image.content.toString('base64')}`;
+      const reference = saveMediaImage(dataImage, 'products');
+      savedMedia.push({ ...image, reference });
+    }
+
+    database.exec('BEGIN IMMEDIATE');
+    try {
+      const updateImage = database.prepare('UPDATE productos SET imagen_url = ?, fecha_actualizacion = CURRENT_TIMESTAMP WHERE id = ?');
+      for (const image of savedMedia) {
+        updateImage.run(image.reference, image.product.id);
+        recordAuditEvent(actor, 'producto', image.product.id, 'modificado', ['image']);
+      }
+      database.exec('COMMIT');
+    } catch (error) {
+      database.exec('ROLLBACK');
+      throw error;
+    }
+  } catch (error) {
+    for (const image of savedMedia) deleteMediaImage(image.reference);
+    throw error;
+  }
+
+  const cleanupFailures = [];
+  for (const image of savedMedia) {
+    try {
+      deleteMediaImage(image.product.image);
+    } catch (error) {
+      console.error(`No se pudo eliminar la imagen anterior del producto ${image.product.id}:`, error.message);
+      cleanupFailures.push(image.product.id);
+    }
+  }
+  return {
+    processed: images.length,
+    updated: savedMedia.length,
+    unchanged,
+    unmatchedCount: unmatched.length,
+    unmatched: unmatched.slice(0, 20),
+    cleanupWarnings: cleanupFailures.length,
+  };
+}
+function listProducts() { return database.prepare('SELECT p.id, p.nombre AS name, p.id_categoria AS categoryId, c.nombre AS category, c.id_categoria_padre AS parentCategoryId, cp.nombre AS parentCategory, p.descripcion AS description, p.imagen_url AS image, COALESCE(um.abreviatura, \'UND\') AS unit FROM productos p LEFT JOIN categorias_producto c ON c.id = p.id_categoria LEFT JOIN categorias_producto cp ON cp.id = c.id_categoria_padre LEFT JOIN unidades_medida um ON um.id = p.id_unidad_medida WHERE p.activo = 1 ORDER BY p.id').all().map((item) => ({ ...item, image: publicImageUrl(item.image) })); }
+function listInactiveProducts() { return database.prepare("SELECT p.id, p.nombre AS name, p.id_categoria AS categoryId, c.nombre AS category, c.id_categoria_padre AS parentCategoryId, cp.nombre AS parentCategory, p.descripcion AS description, p.imagen_url AS image, COALESCE(um.abreviatura, 'UND') AS unit FROM productos p LEFT JOIN categorias_producto c ON c.id = p.id_categoria LEFT JOIN categorias_producto cp ON cp.id = c.id_categoria_padre LEFT JOIN unidades_medida um ON um.id = p.id_unidad_medida WHERE p.estado = 'inactivo' ORDER BY p.id DESC").all().map((item) => ({ ...item, image: publicImageUrl(item.image) })); }
 // Registra un producto nuevo con su categoría e imagen.
 function createProduct(data, actor) {
   const categoryId = Number(data.categoryId);
@@ -588,7 +1116,7 @@ function createProduct(data, actor) {
   database.exec('BEGIN');
   let id;
   try {
-    id = Number(database.prepare('INSERT INTO productos (codigo, nombre, descripcion, id_categoria, id_unidad_medida, imagen_url) VALUES (?, ?, ?, ?, ?, ?)').run(nextCode('PRD', 'productos'), data.name, data.description, categoryId, unitId, image).lastInsertRowid);
+    id = Number(database.prepare('INSERT INTO productos (nombre, descripcion, id_categoria, id_unidad_medida, imagen_url) VALUES (?, ?, ?, ?, ?)').run(data.name, data.description, categoryId, unitId, image).lastInsertRowid);
     recordAuditEvent(actor, 'producto', id, 'creado', ['name', 'description', 'categoryId', 'unit', 'image']);
     database.exec('COMMIT');
   } catch (error) {
@@ -622,7 +1150,7 @@ function updateProduct(id, data, actor) {
 function deleteProduct(id, actor) {
   database.exec('BEGIN');
   try {
-    const result = database.prepare('UPDATE productos SET activo = 0, fecha_actualizacion = CURRENT_TIMESTAMP WHERE id = ? AND activo = 1').run(id);
+    const result = database.prepare("UPDATE productos SET activo = 0, estado = 'inactivo', fecha_actualizacion = CURRENT_TIMESTAMP WHERE id = ? AND activo = 1").run(id);
     if (result.changes) recordAuditEvent(actor, 'producto', id, 'desactivado', ['active']);
     database.exec('COMMIT');
     return result.changes > 0;
@@ -632,7 +1160,7 @@ function deleteProduct(id, actor) {
   }
 }
 function reactivateProduct(id, actor) {
-  const product = database.prepare('SELECT id, id_categoria AS categoryId FROM productos WHERE id = ? AND activo = 0').get(id);
+  const product = database.prepare("SELECT id, id_categoria AS categoryId FROM productos WHERE id = ? AND activo = 0 AND estado = 'inactivo'").get(id);
   if (!product) return null;
   if (!product.categoryId) throw new Error('El producto no tiene una categoría asociada; asígnale una antes de activarlo.');
   const category = database.prepare('SELECT activo FROM categorias_producto WHERE id = ?').get(product.categoryId);
@@ -640,7 +1168,7 @@ function reactivateProduct(id, actor) {
   if (!category.activo) throw new Error('La categoría del producto está inactiva, debes activarla primero.');
   database.exec('BEGIN');
   try {
-    const result = database.prepare('UPDATE productos SET activo = 1, fecha_actualizacion = CURRENT_TIMESTAMP WHERE id = ? AND activo = 0').run(id);
+    const result = database.prepare("UPDATE productos SET activo = 1, estado = 'activo', fecha_actualizacion = CURRENT_TIMESTAMP WHERE id = ? AND activo = 0 AND estado = 'inactivo'").run(id);
     if (!result.changes) { database.exec('COMMIT'); return null; }
     recordAuditEvent(actor, 'producto', id, 'reactivado', ['active']);
     database.exec('COMMIT');
@@ -699,4 +1227,4 @@ initializeAttentionPoints();
 initializeEmailTemplates();
 migrateLegacyImages();
 module.exports = { listProducts, listCategories, listCatalogSummary, listCatalogProducts, getCategoryImage, getMediaFile: mediaFile, createCategory, updateCategory, deleteCategory, listUnits, createUnit, updateUnit, deleteUnit, getCompanySettings, getAboutSettings, getAboutSettingsAdmin, getAboutImage, updateAboutSettings, getPromotionalPopup, getPromotionalPopupAdmin, getPromotionalPopupImage, updatePromotionalPopup, deletePromotionalPopup, updateContactNumbers, updateSocialNetworks, updateExperienceKpis, updateEmailSignature, listEmailTemplates, getEmailTemplate, updateEmailTemplate, getKpis, listAdditionalKpis, createAdditionalKpi, deleteAdditionalKpi, listTimelineItems, createTimelineItem, updateTimelineItem, deleteTimelineItem, listPrivacyPolicySections, createPrivacyPolicySection, updatePrivacyPolicySection, deletePrivacyPolicySection, listBanners, getBannerImage, listBannersAdmin, createBanner, updateBanner, deleteBanner, listCommercialPartners, createCommercialPartner, updateCommercialPartner, deleteCommercialPartner, listAttentionPoints, createAttentionPoint, updateAttentionPoint, deleteAttentionPoint, createProduct, updateProduct, deleteProduct, listJobApplications, createJobApplication, updateJobApplication, deleteJobApplication, getJobApplicationCv, listClients, createClient, updateClient, deleteClient, createSalesUser, listSalesUsers, updateSalesUser, deleteSalesUser, authenticate, changeOwnPassword, getClientById, updateOwnClient, listQuotesByClient, updateOwnQuote, updateQuoteAdmin, listOrdersByClient, createQuote, listQuotes, createOrderFromQuote, updateOrderItems, listOrders, getAnalyticsSnapshot, listAuditEvents };
-Object.assign(module.exports, { listInactiveProducts, reactivateProduct, listInactiveCategories, reactivateCategory, listInactiveClients, reactivateClient, listInactiveSalesUsers, reactivateSalesUser });
+Object.assign(module.exports, { listInactiveProducts, reactivateProduct, listInactiveCategories, reactivateCategory, listInactiveClients, reactivateClient, listInactiveSalesUsers, reactivateSalesUser, syncErpProducts, getErpProductSyncStatus, listSyncedErpProducts, listErpProductsForExport, updateProductsFromErpWorkbook, importProductImagesByErpCode });

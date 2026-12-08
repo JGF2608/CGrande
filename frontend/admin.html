@@ -71,16 +71,18 @@
 
     <!-- Organiza la creación de categorías y productos del catálogo. -->
     <details class="admin-section"><summary>Catálogo: categorías y productos</summary><div class="section-content">
+      <details class="admin-card list-card inactive-records"><summary>Sincronización de productos ERP</summary><div><p>Descarga códigos, nombres y precios referenciales del ERP a la base de datos de la web. Los nuevos productos quedan en revisión y no se publican hasta asignarles categoría e imagen.</p><div class="admin-form-actions"><button id="sync-erp-products" class="button" type="button">Sincronizar ahora</button><button id="export-erp-products" class="button" type="button">Exportar a Excel (.xlsx)</button></div><p id="erp-sync-message" class="message" aria-live="polite"></p><p id="erp-export-message" class="message" aria-live="polite"></p><div id="erp-sync-status" role="status" aria-live="polite">Cargando estado de sincronización…</div></div></details>
+      <details class="admin-card list-card inactive-records"><summary>Actualización masiva desde Excel</summary><div><p>Modifica la descripción, categoría, unidad e imagen en la hoja «Productos». Se puede cargar el Excel, un ZIP de imágenes o ambos. Se actualizarán solo filas con «ID producto web». Las celdas vacías se conservan sin cambios.</p><form id="erp-products-import-form"><div class="form-grid"><label>Archivo Excel de materiales (.xlsx)<input id="erp-products-import-file" type="file" accept=".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" /></label><label>Archivo ZIP de imágenes (.zip)<input id="erp-products-images-file" type="file" accept=".zip,application/zip,application/x-zip-compressed" /></label><small class="full-width">Para la actualización de materiales, debe primero exportar el excel de materiales y modificar los campos «Descripción Web», «Categoría Web», «Unidad Web» y «Activo en web» de los materiales a actualizar. Guiarse de la pestaña «Atributos» para un correcto llenado.</small><small class="full-width">En el ZIP, cada imagen debe llamarse solo con el número del código ERP, por ejemplo «12345.webp». Se ignora el texto del código y se conservan los ceros iniciales. Formatos PNG, JPG o WebP; máximo 5 MB por imagen y 100 MB por ZIP. El Excel admite hasta 10 MB.</small></div><button id="import-erp-products" class="button" type="submit">Actualizar productos desde Excel</button><p id="erp-import-message" class="message" aria-live="polite"></p></form></div></details>
       <!-- Registra la categoría con su descripción e imagen. -->
-      <form id="category-form" class="admin-card"><h3>Nueva categoría</h3><p>Registra una categoría para organizar los productos del catálogo.</p><div class="form-grid">
+      <details class="admin-card list-card inactive-records"><summary>Nueva categoría</summary><div><form id="category-form"><p>Registra una categoría para organizar los productos del catálogo.</p><div class="form-grid">
         <label>Nombre<input name="name" required placeholder="Ejemplo: Abarrotes" /></label>
         <label class="full-width">Descripción <small>(opcional)</small><textarea name="description" placeholder="Describe esta categoría"></textarea></label>
         <label class="full-width">Imagen de categoría<input id="category-image-file" type="file" accept="image/png,image/jpeg,image/webp" /></label>
         <small class="full-width">Formato PNG, JPG o WebP. Máximo 2 MB.</small><img id="category-image-preview" class="image-preview hidden full-width" alt="Vista previa de categoría" />
       </div><div class="admin-form-actions"><button class="button">Agregar categoría</button><button id="cancel-category" class="text-button" type="button">Cancelar</button></div><p class="message" id="category-message"></p>
-      </form>
+      </form></div></details>
       <!-- Registra el producto con su categoría, unidad e imagen. -->
-      <form id="product-form" class="admin-card list-card"><h3>Nuevo producto</h3><div class="form-grid">
+      <details class="admin-card list-card inactive-records"><summary>Nuevo producto</summary><div><form id="product-form"><div class="form-grid">
         <label>Nombre<input name="name" required /></label><label>Categoría<select name="categoryId" id="product-category-select" required><option value="">Primero crea una categoría</option></select></label>
         <div class="unit-selector-field"><label for="product-unit-select">Unidad de medida</label><div class="unit-selector-row"><select name="unit" id="product-unit-select" required><option value="">Cargando unidades…</option></select><button id="manage-units" class="button unit-manage-button" type="button">Gestionar unidades</button></div></div>
         <!-- Muestra los campos para crear, editar y eliminar unidades sin salir del producto. -->
@@ -89,10 +91,8 @@
         <label class="full-width">Imagen del producto<input id="product-image-file" type="file" accept="image/png,image/jpeg,image/webp" /></label>
         <small class="full-width">Formato PNG, JPG o WebP. Máximo 2 MB.</small><img id="product-image-preview" class="image-preview hidden full-width" alt="Vista previa de producto" />
       </div><div class="admin-form-actions"><button id="product-submit" class="button" type="submit">Agregar producto</button><button id="cancel-product" class="text-button" type="button">Cancelar</button></div><p class="message" id="product-message"></p>
-      </form>
-      <div class="admin-card list-card"><h3>Catálogo registrado</h3><p>Cada categoría contiene sus productos asociados.</p><div id="admin-products" class="catalog-loading" role="status" aria-live="polite" aria-busy="true"><img src="/assets/catalog-loading-groceries-v3.webp" alt="" /><span>Cargando categorías y productos…</span></div></div>
+      </form></div></details>
       <details id="inactive-categories-section" class="admin-card list-card inactive-records hidden"><summary>Categorías inactivas</summary><div id="admin-inactive-categories"></div></details>
-      <details id="inactive-products-section" class="admin-card list-card inactive-records hidden"><summary>Productos inactivos</summary><div id="admin-inactive-products"></div></details>
     </div></details>
 
     <!-- Permite registrar clientes y revisar los que ya existen. -->

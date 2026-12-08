@@ -3,11 +3,47 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const database = require('../base_de_datos/base_de_datos');
+const { createErpProductsWorkbook } = require('./erp-products-export');
+const { parseErpProductsWorkbook } = require('./erp-products-import');
+const { parseProductImagesArchive } = require('./erp-product-images-import');
 const email = require('./correo');
 const { createErpProductService } = require('./api-erp-products');
 const { createAnalyticsService } = require('./analytics/analytics-service');
 const erpProducts = createErpProductService();
 const analytics = createAnalyticsService({ getBusinessSnapshot: database.getAnalyticsSnapshot });
+const erpSyncIntervalMs = 24 * 60 * 60 * 1000;
+let erpSyncRunning = false;
+let erpSyncTimer = null;
+
+async function syncErpProductsFromSource() {
+  if (erpSyncRunning) {
+    const error = new Error('Ya hay una sincronización de productos ERP en curso.');
+    error.statusCode = 409;
+    throw error;
+  }
+  erpSyncRunning = true;
+  try {
+    const products = await erpProducts.listProducts();
+    const productsToSync = products.slice(0, 10);
+    return database.syncErpProducts(productsToSync, { completeSnapshot: productsToSync.length === products.length });
+  } finally {
+    erpSyncRunning = false;
+  }
+}
+
+function scheduleAutomaticErpSync(delay = erpSyncIntervalMs) {
+  if (erpSyncTimer) clearTimeout(erpSyncTimer);
+  erpSyncTimer = setTimeout(async () => {
+    try {
+      const result = await syncErpProductsFromSource();
+      console.info(`Sincronización automática ERP completada: ${result.total} productos, ${result.inserted} nuevos, ${result.updated} actualizados.`);
+    } catch (error) {
+      console.error('No se pudo completar la sincronización automática del ERP:', error.message);
+    }
+    scheduleAutomaticErpSync();
+  }, Math.max(1000, delay));
+  erpSyncTimer.unref();
+}
 
 const port = Number(process.env.PORT || 3000);
 // Permite fijar la interfaz de escucha en producción para que Apache sirva la app desde localhost.
@@ -17,6 +53,8 @@ const allowedStatuses = ['Pedido en curso', 'Pedido en camino', 'Pedido entregad
 const sessions = new Map();
 const sessionDurationMs = 8 * 60 * 60 * 1000;
 const maximumJsonBodyBytes = 3 * 1024 * 1024;
+const maximumErpProductsImportBytes = 10 * 1024 * 1024;
+const maximumErpProductImagesImportBytes = 100 * 1024 * 1024;
 const maximumRateLimitEntries = 10000;
 const requestRateLimits = new Map();
 const loginAttemptLimits = new Map();
@@ -32,9 +70,9 @@ function serveImage(response, image) { if (String(image || '').startsWith('data:
 function requestError(message, statusCode = 400) { const error = new Error(message); error.statusCode = statusCode; return error; }
 // Lee y limita el tamaño de los datos JSON enviados por el cliente.
 function readBody(request) { return new Promise((resolve, reject) => { let body = '', size = 0, finished = false; request.on('data', (chunk) => { if (finished) return; size += chunk.length; if (size > maximumJsonBodyBytes) { finished = true; request.resume(); reject(requestError('La solicitud supera el tamaño máximo permitido.', 413)); return; } body += chunk; }); request.on('end', () => { if (finished) return; try { resolve(JSON.parse(body || '{}')); } catch { reject(requestError('Datos inválidos')); } }); request.on('error', reject); }); }
-function readRawBody(request, maximumBytes) { return new Promise((resolve, reject) => { const chunks = []; let size = 0, finished = false; request.on('data', (chunk) => { if (finished) return; size += chunk.length; if (size > maximumBytes) { finished = true; request.resume(); reject(requestError('El archivo PDF supera el máximo permitido de 5 MB.', 413)); return; } chunks.push(chunk); }); request.on('end', () => { if (!finished) resolve(Buffer.concat(chunks)); }); request.on('error', reject); }); }
+function readRawBody(request, maximumBytes, limitMessage = 'El archivo supera el tamaño máximo permitido.') { return new Promise((resolve, reject) => { const chunks = []; let size = 0, finished = false; request.on('data', (chunk) => { if (finished) return; size += chunk.length; if (size > maximumBytes) { finished = true; request.resume(); reject(requestError(limitMessage, 413)); return; } chunks.push(chunk); }); request.on('end', () => { if (!finished) resolve(Buffer.concat(chunks)); }); request.on('error', reject); }); }
 // Extrae los datos y el PDF de una postulación laboral.
-async function readJobApplication(request) { const type = String(request.headers['content-type'] || ''); const boundaryMatch = type.match(/boundary=(?:"([^"]+)"|([^;\s]+))/i); const boundary = boundaryMatch?.[1] || boundaryMatch?.[2]; if (!boundary) throw new Error('No pudimos leer el formulario.'); const raw = await readRawBody(request, 5 * 1024 * 1024 + 64 * 1024); const separator = Buffer.from(`--${boundary}`); const values = {}; let file = null; let offset = raw.indexOf(separator) + separator.length + 2; while (offset > separator.length + 1 && offset < raw.length) { const next = raw.indexOf(separator, offset); if (next < 0) break; const part = raw.subarray(offset, next - 2); const divider = part.indexOf(Buffer.from('\r\n\r\n')); if (divider >= 0) { const headers = part.subarray(0, divider).toString('utf8'); const content = part.subarray(divider + 4); const name = headers.match(/name="([^"]+)"/i)?.[1]; const filename = headers.match(/filename="([^"]*)"/i)?.[1]; if (name === 'cv') file = { name: filename || 'cv.pdf', type: headers.match(/Content-Type:\s*([^\r\n]+)/i)?.[1]?.trim().toLowerCase() || '', content }; else if (name) values[name] = content.toString('utf8').trim(); } offset = next + separator.length + 2; }
+async function readJobApplication(request) { const type = String(request.headers['content-type'] || ''); const boundaryMatch = type.match(/boundary=(?:"([^"]+)"|([^;\s]+))/i); const boundary = boundaryMatch?.[1] || boundaryMatch?.[2]; if (!boundary) throw new Error('No pudimos leer el formulario.'); const raw = await readRawBody(request, 5 * 1024 * 1024 + 64 * 1024, 'El archivo PDF supera el máximo permitido de 5 MB.'); const separator = Buffer.from(`--${boundary}`); const values = {}; let file = null; let offset = raw.indexOf(separator) + separator.length + 2; while (offset > separator.length + 1 && offset < raw.length) { const next = raw.indexOf(separator, offset); if (next < 0) break; const part = raw.subarray(offset, next - 2); const divider = part.indexOf(Buffer.from('\r\n\r\n')); if (divider >= 0) { const headers = part.subarray(0, divider).toString('utf8'); const content = part.subarray(divider + 4); const name = headers.match(/name="([^"]+)"/i)?.[1]; const filename = headers.match(/filename="([^"]*)"/i)?.[1]; if (name === 'cv') file = { name: filename || 'cv.pdf', type: headers.match(/Content-Type:\s*([^\r\n]+)/i)?.[1]?.trim().toLowerCase() || '', content }; else if (name) values[name] = content.toString('utf8').trim(); } offset = next + separator.length + 2; }
   return { ...values, cv: file };
 }
 // Comprueba los datos obligatorios del cliente antes de guardarlos.
@@ -143,6 +181,102 @@ const server = http.createServer(async (request, response) => {
             ? error.message
             : 'No fue posible consultar los productos del ERP.',
         });
+      }
+    }
+    if (request.method === 'GET' && url.pathname === '/api/admin/erp-products') {
+      if (!requireRole(request, response, 'administracion')) return;
+      return sendJson(response, 200, { status: database.getErpProductSyncStatus() });
+    }
+    if (request.method === 'GET' && url.pathname === '/api/admin/erp-products/export') {
+      if (!requireRole(request, response, 'administracion')) return;
+      let erpSourceProducts;
+      try {
+        erpSourceProducts = await erpProducts.listProducts();
+      } catch (error) {
+        console.error('No se pudieron consultar los productos ERP para exportar:', error.message);
+        return sendJson(response, error.statusCode || 503, {
+          message: error.code === 'ERP_CONFIGURATION' ? error.message : 'No fue posible consultar el ERP para exportar los productos.',
+        });
+      }
+      const products = database.listErpProductsForExport(erpSourceProducts);
+      let workbook;
+      try {
+        workbook = await createErpProductsWorkbook(products, {
+          categories: database.listCategories().map((category) => category.name),
+          units: database.listUnits().map((unit) => unit.name),
+        });
+      } catch (error) {
+        console.error('No se pudo generar el archivo Excel de productos:', error.message);
+        return sendJson(response, 500, { message: 'No se pudo generar el archivo Excel de productos.' });
+      }
+      response.writeHead(200, {
+        'Content-Type': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+        'Content-Disposition': 'attachment; filename="productos-erp.xlsx"',
+        'Cache-Control': 'no-store',
+        'X-Exported-Products': String(products.length),
+      });
+      return response.end(workbook);
+    }
+    if (request.method === 'POST' && url.pathname === '/api/admin/erp-products/import') {
+      const actor = requireRole(request, response, 'administracion');
+      if (!actor) return;
+      const contentType = String(request.headers['content-type'] || '').split(';')[0].trim().toLowerCase();
+      if (contentType !== 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet') {
+        return sendJson(response, 415, { message: 'Carga un archivo Excel .xlsx exportado desde esta sección.' });
+      }
+      try {
+        const workbook = await readRawBody(
+          request,
+          maximumErpProductsImportBytes,
+          'El archivo Excel supera el máximo permitido de 10 MB.',
+        );
+        const updates = await parseErpProductsWorkbook(workbook);
+        const result = database.updateProductsFromErpWorkbook(updates, actor);
+        return sendJson(response, 200, result);
+      } catch (error) {
+        if (error.statusCode === 400 || error.statusCode === 413) {
+          return sendJson(response, error.statusCode, { message: error.message });
+        }
+        console.error('No se pudo actualizar el catálogo desde Excel:', error.message);
+        return sendJson(response, 500, { message: 'No se pudo actualizar el catálogo desde Excel.' });
+      }
+    }
+    if (request.method === 'POST' && url.pathname === '/api/admin/erp-products/import-images') {
+      const actor = requireRole(request, response, 'administracion');
+      if (!actor) return;
+      const contentType = String(request.headers['content-type'] || '').split(';')[0].trim().toLowerCase();
+      if (!['application/zip', 'application/x-zip-compressed'].includes(contentType)) {
+        return sendJson(response, 415, { message: 'Carga un archivo ZIP de imágenes.' });
+      }
+      try {
+        const archive = await readRawBody(
+          request,
+          maximumErpProductImagesImportBytes,
+          'El archivo ZIP supera el máximo permitido de 100 MB.',
+        );
+        const images = await parseProductImagesArchive(archive);
+        const result = database.importProductImagesByErpCode(images, actor);
+        return sendJson(response, 200, result);
+      } catch (error) {
+        if (error.statusCode === 400 || error.statusCode === 413) {
+          return sendJson(response, error.statusCode, { message: error.message });
+        }
+        console.error('No se pudieron importar las imágenes del catálogo:', error.message);
+        return sendJson(response, 500, { message: 'No se pudieron importar las imágenes del catálogo.' });
+      }
+    }
+    if (request.method === 'POST' && url.pathname === '/api/admin/erp-products/sync') {
+      if (!requireRole(request, response, 'administracion')) return;
+      try {
+        const result = await syncErpProductsFromSource();
+        scheduleAutomaticErpSync();
+        return sendJson(response, 200, result);
+      } catch (error) {
+        console.error('No se pudieron sincronizar los productos del ERP:', error.message);
+        const message = error.code === 'ERP_CONFIGURATION' || error.code === 'ERP_EMPTY_PRODUCTS' || error.statusCode === 409
+          ? error.message
+          : 'No fue posible sincronizar los productos del ERP.';
+        return sendJson(response, error.statusCode || 503, { message });
       }
     }
     // Entrega el catálogo público y las imágenes guardadas.
@@ -282,4 +416,11 @@ server.keepAliveTimeout = 5 * 1000;
 server.maxConnections = Number(process.env.MAX_CONNECTIONS || 500);
 // Escucha en todas las interfaces para que el proxy del alojamiento pueda alcanzar la aplicación.
 server.on('error', (error) => console.error(`No fue posible iniciar el servidor en el puerto ${port}:`, error));
-server.listen(port, host, () => console.log(`MVP listo en http://${host}:${port}`));
+server.listen(port, host, () => {
+  console.log(`MVP listo en http://${host}:${port}`);
+  const { syncedAt } = database.getErpProductSyncStatus();
+  if (syncedAt) {
+    const elapsed = Date.now() - Date.parse(syncedAt);
+    scheduleAutomaticErpSync(erpSyncIntervalMs - elapsed);
+  }
+});
