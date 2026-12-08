@@ -25,5 +25,10 @@
   },
   "engines": {
     "node": ">=22.13.0"
+  },
+  "overrides": {
+    "exceljs": {
+      "unzipper": "0.12.4"
+    }
   }
 }

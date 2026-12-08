@@ -24,8 +24,7 @@ async function syncErpProductsFromSource() {
   erpSyncRunning = true;
   try {
     const products = await erpProducts.listProducts();
-    const productsToSync = products.slice(0, 10);
-    return database.syncErpProducts(productsToSync, { completeSnapshot: productsToSync.length === products.length });
+    return database.syncErpProducts(products, { completeSnapshot: true });
   } finally {
     erpSyncRunning = false;
   }
